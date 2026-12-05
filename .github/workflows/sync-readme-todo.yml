@@ -1,0 +1,154 @@
+name: Sync README TODO
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Extract TODOs, update README, and push dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main:refs/remotes/origin/main
+          python - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+
+          TITLE = "### 📝 Complete TODO List"
+          NEXT_SECTION = "\n## 🤝 Contributing"
+          TODO_RE = re.compile(r'#\s*TODO\s*:?\s*(.*)$')
+
+          def git_output(*args):
+              return subprocess.check_output(args, text=True)
+
+          def extract(text, path):
+              items = []
+              for line_number, line in enumerate(text.splitlines(), 1):
+                  match = TODO_RE.search(line)
+                  if match:
+                      message = match.group(1).strip()
+                      items.append((path, line_number, message))
+              return items
+
+          def extract_ref(ref):
+              paths = sorted(
+                  path for path in git_output('git', 'ls-tree', '-r', '--name-only', ref).splitlines()
+                  if path.endswith('.py')
+              )
+              items = []
+              for path in paths:
+                  text = git_output('git', 'show', f'{ref}:{path}')
+                  items.extend(extract(text, path))
+              return sorted(items, key=lambda item: (item[0], item[1]))
+
+          def extract_worktree():
+              paths = sorted(
+                  path for path in git_output('git', 'ls-tree', '-r', '--name-only', 'HEAD').splitlines()
+                  if path.endswith('.py')
+              )
+              items = []
+              for path in paths:
+                  text = pathlib.Path(path).read_text(encoding='utf-8')
+                  items.extend(extract(text, path))
+              return sorted(items, key=lambda item: (item[0], item[1]))
+
+          def render(items):
+              return [f'- [ ] **{path}:{line}** - {message}' for path, line, message in items]
+
+          def readme_items(text):
+              tail = text.split(TITLE, 1)[1]
+              section = tail.split(NEXT_SECTION, 1)[0]
+              return [line for line in section.splitlines() if line.startswith('- [ ] **')]
+
+          main_items = extract_ref('origin/main')
+          dev_items = extract_worktree()
+          main_lines = render(main_items)
+          dev_lines = render(dev_items)
+
+          readme_path = pathlib.Path('README.md')
+          original = readme_path.read_text(encoding='utf-8')
+          if original.count(TITLE) != 1:
+              raise SystemExit('README title is missing or occurs more than once')
+          baseline_lines = readme_items(original)
+
+          if main_lines != baseline_lines:
+              print('ERROR: extracted main TODOs do not match the existing README baseline')
+              print(f'main extracted={len(main_lines)} README baseline={len(baseline_lines)}')
+              for index in range(max(len(main_lines), len(baseline_lines))):
+                  expected = main_lines[index] if index < len(main_lines) else '<missing>'
+                  actual = baseline_lines[index] if index < len(baseline_lines) else '<missing>'
+                  if expected != actual:
+                      print(f'first difference at item {index + 1}:')
+                      print(f'  extracted main: {expected}')
+                      print(f'  README baseline: {actual}')
+                      break
+              raise SystemExit(1)
+
+          print(f'Validated main baseline: {len(main_lines)} TODO entries')
+          print(f'Dev TODO entries: {len(dev_lines)}')
+
+          main_descriptions = {(path, message) for path, _, message in main_items}
+          dev_descriptions = {(path, message) for path, _, message in dev_items}
+          removed = sorted(main_descriptions - dev_descriptions)
+          added = sorted(dev_descriptions - main_descriptions)
+          print(f'Removed TODO entries: {len(removed)}')
+          for path, message in removed:
+              print(f'  - {path}: {message}')
+          print(f'Added TODO entries: {len(added)}')
+          for path, message in added:
+              print(f'  + {path}: {message}')
+
+          title_start = original.index(TITLE)
+          section_start = title_start + len(TITLE)
+          section_end = original.index(NEXT_SECTION, section_start)
+          updated = (
+              original[:section_start]
+              + '\n\n'
+              + '\n'.join(dev_lines)
+              + '\n'
+              + original[section_end:]
+          )
+
+          if updated == original:
+              print('README already matches the dev TODO extraction')
+          else:
+              readme_path.write_text(updated, encoding='utf-8')
+              print('README TODO section updated from dev extraction')
+              # Save diagnostics outside the repository for the workflow log.
+              pathlib.Path('/tmp/dev_todo_count.txt').write_text(str(len(dev_lines)) + '\n', encoding='utf-8')
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet -- README.md; then
+            git add README.md
+            git commit -m "docs: update complete TODO list"
+            git push origin HEAD:dev
+          else
+            echo "No README changes to commit"
+          fi
+
+      - name: Verify remote dev README and clean up
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch origin dev:refs/remotes/origin/dev
+          echo "Remote dev README blob: $(git rev-parse origin/dev:README.md)"
+          echo "Remote dev HEAD: $(git rev-parse origin/dev)"
+          # Remove the temporary branch after the dev update; this workflow is
+          # intentionally not part of the dev branch tree.
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${GITHUB_REF_NAME}" || true
